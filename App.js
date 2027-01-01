@@ -12,6 +12,7 @@ import {
   ActivityIndicator,
   Linking,
   AppState,
+  BackHandler,
 } from 'react-native';
 import AsyncStorage from '@react-native-async-storage/async-storage';
 
@@ -20,6 +21,9 @@ const REFRESH_INTERVAL = 6 * 60 * 60 * 1000;
 const LAST_UPDATE_KEY = 'aeon_last_successful_update';
 const LAST_GLOBAL_UPDATE_KEY = 'aeon_last_global_successful_update';
 const GLOBAL_CHECKPOINT_KEY = 'aeon_global_sync_checkpoint';
+const PINNED_TOPICS_KEY = 'aeon_pinned_topics_v1';
+const MAX_TOPIC_RETRIES = 3;
+const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
 
 const collections = [
   { name: 'Philosophy', number: '01', topics: 19, color: '#DCECF8', description: 'Essays and videos on philosophy, the history of ideas, ethics and life’s big questions.' },
@@ -185,7 +189,12 @@ async function fetchTopicContent(topic) {
   let hasNext = true;
 
   while (hasNext) {
-    const response = await fetch(API, {
+    const controller = new AbortController();
+    const timeout = setTimeout(() => controller.abort(), 25000);
+    let response;
+    try {
+      response = await fetch(API, {
+      signal: controller.signal,
       method: 'POST',
       headers: {'Content-Type': 'application/json'},
       body: JSON.stringify({
@@ -195,7 +204,12 @@ async function fetchTopicContent(topic) {
           afterCursor: cursor,
         },
       }),
-    });
+      });
+    } catch (networkError) {
+      throw new Error(networkError.name === 'AbortError' ? 'Aeon request timed out.' : 'Unable to connect to Aeon. Check your internet connection.');
+    } finally {
+      clearTimeout(timeout);
+    }
 
     if (!response.ok) {
       throw new Error('Network error. Please try again.');
@@ -286,6 +300,7 @@ export default function App() {
   const [error, setError] = useState('');
   const [sortNewestFirst, setSortNewestFirst] = useState(true);
   const [lastUpdated, setLastUpdated] = useState(null);
+  const [pinnedTopics, setPinnedTopics] = useState({});
 
   const [globalSyncing, setGlobalSyncing] = useState(false);
   const [globalProgress, setGlobalProgress] = useState(0);
@@ -315,14 +330,32 @@ export default function App() {
     }))
   );
 
+  const togglePinnedTopic = async topic => {
+    const key = getTopicKey(selectedCollection, topic);
+    const next = {...pinnedTopics};
+    if (next[key]) delete next[key]; else next[key] = true;
+    setPinnedTopics(next);
+    try { await AsyncStorage.setItem(PINNED_TOPICS_KEY, JSON.stringify(next)); }
+    catch (e) { setError('Could not save pinned topics on this device.'); }
+  };
+
+  const sortedFilteredTopics = filteredTopics.slice().sort((a, b) => {
+    const aPinned = !!pinnedTopics[getTopicKey(selectedCollection, a)];
+    const bPinned = !!pinnedTopics[getTopicKey(selectedCollection, b)];
+    return Number(bPinned) - Number(aPinned) || currentTopics.indexOf(a) - currentTopics.indexOf(b);
+  });
+
   // Restore saved update time and any unfinished global sync.
   useEffect(() => {
     const restoreState = async () => {
       try {
-        const [lastUpdate, checkpointRaw] = await Promise.all([
+        const [lastUpdate, checkpointRaw, pinnedRaw] = await Promise.all([
           AsyncStorage.getItem(LAST_UPDATE_KEY),
           AsyncStorage.getItem(GLOBAL_CHECKPOINT_KEY),
+          AsyncStorage.getItem(PINNED_TOPICS_KEY),
         ]);
+
+        if (pinnedRaw) setPinnedTopics(JSON.parse(pinnedRaw));
 
         if (lastUpdate) {
           setLastUpdated(Number(lastUpdate));
@@ -362,39 +395,32 @@ export default function App() {
     restoreState();
   }, []);
 
-  // Update one selected topic.
-  const syncTopic = async (topic, showLoader = false) => {
-    if (!topic || syncingRef.current || globalSyncingRef.current) return;
-
+  // Update one selected topic with bounded retries and cached-content preservation.
+  const syncTopic = async (topic, showLoader = false, collectionOverride = null) => {
+    const collection = collectionOverride || selectedCollection;
+    if (!topic || !collection || syncingRef.current || globalSyncingRef.current) return;
     syncingRef.current = true;
     setError('');
-
     if (showLoader) setRefreshing(true);
-
+    let lastError = null;
     try {
-      const freshContent = await fetchTopicContent(topic);
-      const cleanContent = deduplicateContent(freshContent);
-      const now = Date.now();
-
-      await AsyncStorage.setItem(
-        cacheKey(selectedCollection, topic),
-        JSON.stringify(cleanContent)
-      );
-
-      await AsyncStorage.setItem(LAST_UPDATE_KEY, String(now));
-
-      if (selectedTopicRef.current?.name === topic.name) {
-        setContent(cleanContent);
+      for (let attempt = 1; attempt <= MAX_TOPIC_RETRIES; attempt++) {
+        try {
+          const freshContent = deduplicateContent(await fetchTopicContent(topic));
+          const now = Date.now();
+          await AsyncStorage.setItem(cacheKey(collection, topic), JSON.stringify(freshContent));
+          await AsyncStorage.setItem(LAST_UPDATE_KEY, String(now));
+          if (selectedTopicRef.current?.name === topic.name) setContent(freshContent);
+          setLastUpdated(now);
+          lastRefreshRef.current = now;
+          setError('');
+          return;
+        } catch (e) {
+          lastError = e;
+          if (attempt < MAX_TOPIC_RETRIES) await sleep(700 * attempt);
+        }
       }
-
-      setLastUpdated(now);
-      lastRefreshRef.current = now;
-      setError('');
-    } catch (e) {
-      setError(
-        'Could not update from Aeon. Showing saved content if available. ' +
-        (e.message || '')
-      );
+      setError(`Update failed after ${MAX_TOPIC_RETRIES} attempts. Saved catalogue, if available, is unchanged. ${lastError?.message || ''}`);
     } finally {
       syncingRef.current = false;
       setRefreshing(false);
@@ -402,169 +428,102 @@ export default function App() {
     }
   };
 
-  // Update all topics, saving a checkpoint after every successful topic.
+  // Update all topics: retry each topic, continue after failures, then make a final retry pass.
   const syncAllTopics = async () => {
     if (globalSyncingRef.current || syncingRef.current) return;
-
     globalSyncingRef.current = true;
     setGlobalSyncing(true);
     setGlobalStatus('updating');
     setGlobalMessage('Preparing catalogue synchronisation...');
     setGlobalCurrentTopic('');
     setGlobalEta(null);
-
     const total = allTopics.length;
     let checkpoint = null;
-
+    const failed = [];
     try {
-      const savedCheckpoint = await AsyncStorage.getItem(
-        GLOBAL_CHECKPOINT_KEY
-      );
-
-      if (savedCheckpoint) {
-        try {
-          checkpoint = JSON.parse(savedCheckpoint);
-        } catch (e) {
-          checkpoint = null;
-        }
+      const saved = await AsyncStorage.getItem(GLOBAL_CHECKPOINT_KEY);
+      if (saved) { try { checkpoint = JSON.parse(saved); } catch (e) { checkpoint = null; } }
+      if (!checkpoint || !Array.isArray(checkpoint.completedKeys) || checkpoint.total !== total) {
+        checkpoint = {total, completedKeys: [], averageTopicMs: 0, durationSamples: 0, failedTopics: []};
       }
-
-      // Start a fresh update only if no valid checkpoint exists.
-      if (
-        !checkpoint ||
-        !Array.isArray(checkpoint.completedKeys) ||
-        checkpoint.total !== total
-      ) {
-        checkpoint = {
-          total,
-          completedKeys: [],
-          averageTopicMs: 0,
-          durationSamples: 0,
-          failedTopicName: null,
-        };
-      }
-
-      const completedKeys = new Set(checkpoint.completedKeys);
-
-      setGlobalProgress(completedKeys.size);
-      setResumeAvailable(completedKeys.size > 0);
-
+      const completed = new Set(checkpoint.completedKeys);
       let averageTopicMs = Number(checkpoint.averageTopicMs) || 0;
       let durationSamples = Number(checkpoint.durationSamples) || 0;
+      setGlobalProgress(completed.size);
+      setResumeAvailable(completed.size > 0);
+      setGlobalEta(averageTopicMs ? Math.ceil(averageTopicMs * (total-completed.size) / 1000) : null);
 
-      for (let i = 0; i < total; i++) {
-        const {collection, topic} = allTopics[i];
+      const persist = async () => {
+        checkpoint = {total, completedKeys: Array.from(completed), averageTopicMs, durationSamples, failedTopics: failed.map(x => ({key:x.key,name:x.topic.name,collection:x.collection.name}))};
+        await AsyncStorage.setItem(GLOBAL_CHECKPOINT_KEY, JSON.stringify(checkpoint));
+        setGlobalProgress(completed.size);
+        setResumeAvailable(completed.size < total);
+        setGlobalEta(averageTopicMs ? Math.ceil(averageTopicMs * (total-completed.size) / 1000) : null);
+      };
+
+      const updateOne = async entry => {
+        const {collection, topic} = entry;
         const key = getTopicKey(collection, topic);
+        let error = null;
+        for (let attempt = 1; attempt <= MAX_TOPIC_RETRIES; attempt++) {
+          setGlobalCurrentTopic(`${collection.name}: ${topic.name}`);
+          setGlobalMessage(`Updating ${collection.name}: ${topic.name} (attempt ${attempt}/${MAX_TOPIC_RETRIES})`);
+          const started = Date.now();
+          try {
+            const fresh = deduplicateContent(await fetchTopicContent(topic));
+            await AsyncStorage.setItem(cacheKey(collection, topic), JSON.stringify(fresh));
+            const duration = Date.now() - started;
+            durationSamples += 1;
+            averageTopicMs = averageTopicMs ? averageTopicMs + (duration-averageTopicMs)/durationSamples : duration;
+            completed.add(key);
+            await persist();
+            return true;
+          } catch (e) {
+            error = e;
+            if (attempt < MAX_TOPIC_RETRIES) await sleep(900 * attempt);
+          }
+        }
+        failed.push({...entry, error: error?.message || 'Unknown error'});
+        await persist();
+        return false;
+      };
 
-        // Never download a topic that was already saved successfully.
-        if (completedKeys.has(key)) continue;
+      // First pass: do not let one unavailable topic stop the remaining catalogue.
+      for (const entry of allTopics) {
+        const key = getTopicKey(entry.collection, entry.topic);
+        if (completed.has(key)) continue;
+        await updateOne(entry);
+      }
 
-        setGlobalCurrentTopic(`${collection.name}: ${topic.name}`);
-        setGlobalMessage(`Updating ${collection.name}: ${topic.name}`);
-
-        const startTime = Date.now();
-
-        try {
-          const freshContent = await fetchTopicContent(topic);
-          const cleanContent = deduplicateContent(freshContent);
-
-          await AsyncStorage.setItem(
-            cacheKey(collection, topic),
-            JSON.stringify(cleanContent)
-          );
-
-          const duration = Date.now() - startTime;
-
-          durationSamples += 1;
-          averageTopicMs =
-            averageTopicMs === 0
-              ? duration
-              : averageTopicMs +
-                (duration - averageTopicMs) / durationSamples;
-
-          completedKeys.add(key);
-
-          checkpoint = {
-            total,
-            completedKeys: Array.from(completedKeys),
-            averageTopicMs,
-            durationSamples,
-            failedTopicName: null,
-          };
-
-          // Persist immediately after every successful topic.
-          await AsyncStorage.setItem(
-            GLOBAL_CHECKPOINT_KEY,
-            JSON.stringify(checkpoint)
-          );
-
-          setGlobalProgress(completedKeys.size);
-
-          const remaining = total - completedKeys.size;
-
-          setGlobalEta(
-            remaining > 0
-              ? Math.ceil((averageTopicMs * remaining) / 1000)
-              : 0
-          );
-        } catch (e) {
-          // Preserve completed topics and retry this exact topic next time.
-          checkpoint = {
-            total,
-            completedKeys: Array.from(completedKeys),
-            averageTopicMs,
-            durationSamples,
-            failedTopicName: topic.name,
-            failedTopicKey: key,
-          };
-
-          await AsyncStorage.setItem(
-            GLOBAL_CHECKPOINT_KEY,
-            JSON.stringify(checkpoint)
-          );
-
-          setGlobalProgress(completedKeys.size);
-          setGlobalEta(
-            averageTopicMs > 0
-              ? Math.ceil(
-                  (averageTopicMs * (total - completedKeys.size)) / 1000
-                )
-              : null
-          );
-
-          setGlobalStatus('partial');
-          setResumeAvailable(true);
-          setGlobalMessage(
-            `Update stopped at ${topic.name}. ` +
-            `${completedKeys.size} of ${total} topics completed. ` +
-            'Tap Update All to resume from this topic.'
-          );
-
-          return;
+      // Final pass: retry failed topics once more (three attempts each).
+      if (failed.length) {
+        const retryList = failed.splice(0, failed.length);
+        setGlobalMessage(`Final retry pass for ${retryList.length} topics...`);
+        for (const entry of retryList) {
+          await updateOne(entry);
         }
       }
 
-      // All topics have now completed successfully.
+      const remaining = allTopics.filter(x => !completed.has(getTopicKey(x.collection, x.topic)));
       const now = Date.now();
-
-      await AsyncStorage.setItem(LAST_GLOBAL_UPDATE_KEY, String(now));
-      await AsyncStorage.setItem(LAST_UPDATE_KEY, String(now));
-      await AsyncStorage.removeItem(GLOBAL_CHECKPOINT_KEY);
-
-      setLastUpdated(now);
-      lastRefreshRef.current = now;
-      setGlobalProgress(total);
-      setGlobalEta(0);
-      setGlobalStatus('success');
-      setResumeAvailable(false);
-      setGlobalCurrentTopic('');
-      setGlobalMessage(`Successfully updated all ${total} topics.`);
+      if (remaining.length === 0) {
+        await AsyncStorage.setItem(LAST_GLOBAL_UPDATE_KEY, String(now));
+        await AsyncStorage.setItem(LAST_UPDATE_KEY, String(now));
+        await AsyncStorage.removeItem(GLOBAL_CHECKPOINT_KEY);
+        setLastUpdated(now); lastRefreshRef.current = now;
+        setGlobalProgress(total); setGlobalEta(0); setGlobalStatus('success');
+        setResumeAvailable(false); setGlobalCurrentTopic('');
+        setGlobalMessage(`Successfully updated all ${total} topics.`);
+      } else {
+        const names = remaining.slice(0, 8).map(x => x.topic.name).join(', ');
+        const finalCheckpoint = {total, completedKeys:Array.from(completed), averageTopicMs, durationSamples, failedTopics:remaining.map(x=>({key:getTopicKey(x.collection,x.topic),name:x.topic.name,collection:x.collection.name}))};
+        await AsyncStorage.setItem(GLOBAL_CHECKPOINT_KEY, JSON.stringify(finalCheckpoint));
+        setGlobalStatus('partial'); setResumeAvailable(true); setGlobalProgress(completed.size);
+        setGlobalMessage(`${completed.size}/${total} topics updated. ${remaining.length} still need attention: ${names}${remaining.length>8?'…':''}. Tap Resume update to retry them.`);
+      }
     } catch (e) {
-      setGlobalStatus('failed');
-      setResumeAvailable(true);
-      setGlobalMessage(
-        'Could not save update progress. Please try again.'
-      );
+      setGlobalStatus('failed'); setResumeAvailable(true);
+      setGlobalMessage(`Could not save update progress: ${e.message || 'Please try again.'}`);
     } finally {
       globalSyncingRef.current = false;
       setGlobalSyncing(false);
@@ -599,6 +558,18 @@ export default function App() {
       await syncTopic(topic);
     }
   };
+
+  // Android hardware back button follows the in-app navigation stack.
+  useEffect(() => {
+    const onBackPress = () => {
+      if (screen === 'topic') { setScreen('topics'); setError(''); return true; }
+      if (screen === 'topics') { backToCollections(); return true; }
+      if (screen === 'collections') { setScreen('home'); return true; }
+      return false;
+    };
+    const subscription = BackHandler.addEventListener('hardwareBackPress', onBackPress);
+    return () => subscription.remove();
+  }, [screen, selectedCollection, selectedTopic]);
 
   // Periodic refresh while a topic is open.
   useEffect(() => {
@@ -716,13 +687,7 @@ export default function App() {
         {/* HOME */}
         {screen === 'home' && (
           <>
-            <View style={styles.intro}>
-              <Text style={styles.smallHeading}>EXPLORE IDEAS</Text>
-              <Text style={styles.heading}>Ideas worth{"\n"}your time.</Text>
-              <Text style={styles.description}>
-                Discover thoughtful essays and films exploring humanity, science and culture.
-              </Text>
-            </View>
+            <View style={styles.homeIntro}><Text style={styles.smallHeading}>EXPLORE IDEAS</Text><Text style={styles.homeHeading}>Ideas worth your time.</Text><Text style={styles.compactDescription}>Thoughtful essays and films across humanity, science and culture.</Text></View>
 
             <TouchableOpacity
               style={styles.libraryCard}
@@ -746,13 +711,7 @@ export default function App() {
               <Text style={styles.back}>← BACK TO HOME</Text>
             </TouchableOpacity>
 
-            <View style={styles.intro}>
-              <Text style={styles.smallHeading}>THE AEON LIBRARY</Text>
-              <Text style={styles.heading}>Essay collections.</Text>
-              <Text style={styles.description}>
-                Five collections. 114 topics. A world of ideas to explore.
-              </Text>
-            </View>
+            <View style={styles.compactIntro}><Text style={styles.smallHeading}>THE AEON LIBRARY</Text><Text style={styles.screenHeading}>Explore collections</Text><Text style={styles.compactDescription}>Five collections · 114 topics</Text></View>
 
             <View style={styles.collectionGrid}>
               {collections.map(item => (
@@ -775,7 +734,7 @@ export default function App() {
 
               {/* UPDATE ALL */}
               <TouchableOpacity
-                style={[styles.collectionCard, styles.updateAllCard]}
+                style={[styles.syncUtilityCard, styles.updateAllCard]}
                 onPress={syncAllTopics}
                 disabled={globalSyncing}
                 activeOpacity={0.8}
@@ -894,32 +853,20 @@ export default function App() {
               <Text style={styles.back}>← ALL COLLECTIONS</Text>
             </TouchableOpacity>
 
-            <View style={styles.intro}>
-              <Text style={styles.smallHeading}>
-                COLLECTION {selectedCollection.number}
-              </Text>
-              <Text style={styles.heading}>{selectedCollection.name}.</Text>
-              <Text style={styles.description}>
-                {selectedCollection.description}
-              </Text>
+            <View style={styles.compactIntro}>
+              <Text style={styles.smallHeading}>COLLECTION {selectedCollection.number}</Text>
+              <Text style={styles.screenHeading}>{selectedCollection.name}</Text>
+              <Text style={styles.compactDescription} numberOfLines={2}>{selectedCollection.description}</Text>
             </View>
 
-            <Text style={styles.sectionHeading}>Explore topics</Text>
-
-            <TextInput
-              style={styles.searchInput}
-              placeholder={`Search ${selectedCollection.name} topics...`}
-              placeholderTextColor="#8799A8"
-              value={search}
-              onChangeText={setSearch}
-            />
-
-            <Text style={styles.resultCount}>
-              {filteredTopics.length} TOPICS
-            </Text>
+            <Text style={styles.sectionHeading}>Topics <Text style={styles.inlineCount}>· {filteredTopics.length}</Text></Text>
+            <View style={styles.searchWrap}>
+              <TextInput style={styles.searchInput} placeholder={`Search ${selectedCollection.name} topics...`} placeholderTextColor="#8799A8" value={search} onChangeText={setSearch} />
+              {!!search && <TouchableOpacity style={styles.clearSearch} onPress={() => setSearch('')}><Text style={styles.clearSearchText}>×</Text></TouchableOpacity>}
+            </View>
 
             <View style={styles.topicGrid}>
-              {filteredTopics.map(topic => (
+              {sortedFilteredTopics.map(topic => (
                 <TouchableOpacity
                   key={topic.name}
                   style={[
@@ -929,9 +876,12 @@ export default function App() {
                   onPress={() => openTopic(topic)}
                   activeOpacity={0.75}
                 >
-                  <Text style={styles.topicCardNumber}>
-                    {String(currentTopics.indexOf(topic) + 1).padStart(2, '0')}
-                  </Text>
+                  <View style={styles.topicCardTopRow}>
+                    <Text style={styles.topicCardNumber}>{String(currentTopics.indexOf(topic) + 1).padStart(2, '0')}</Text>
+                    <TouchableOpacity style={styles.pinButton} onPress={event => { event.stopPropagation(); togglePinnedTopic(topic); }} hitSlop={8}>
+                      <Text style={[styles.pinIcon, pinnedTopics[getTopicKey(selectedCollection, topic)] && styles.pinIconActive]}>{pinnedTopics[getTopicKey(selectedCollection, topic)] ? '◆' : '◇'}</Text>
+                    </TouchableOpacity>
+                  </View>
 
                   <Text style={styles.topicCardName}>
                     {topic.name}
@@ -953,14 +903,10 @@ export default function App() {
               </Text>
             </TouchableOpacity>
 
-            <View style={styles.intro}>
-              <Text style={styles.smallHeading}>
-                {selectedCollection.name.toUpperCase()} / TOPIC
-              </Text>
-              <Text style={styles.heading}>{selectedTopic.name}.</Text>
-              <Text style={styles.description}>
-                Explore essays and videos filed under this topic.
-              </Text>
+            <View style={styles.compactIntro}>
+              <Text style={styles.smallHeading}>{selectedCollection.name.toUpperCase()} / TOPIC</Text>
+              <Text style={styles.screenHeading}>{selectedTopic.name}</Text>
+              <Text style={styles.compactDescription}>Essays and videos filed under this topic.</Text>
             </View>
 
             <TouchableOpacity
@@ -1011,13 +957,10 @@ export default function App() {
 
             {content.length > 0 && (
               <>
-                <TextInput
-                  placeholder="Search essays and videos..."
-                  placeholderTextColor="#8799A8"
-                  value={contentSearch}
-                  onChangeText={setContentSearch}
-                  style={styles.searchInput}
-                />
+                <View style={styles.searchWrap}>
+                  <TextInput placeholder="Search essays and videos..." placeholderTextColor="#8799A8" value={contentSearch} onChangeText={setContentSearch} style={styles.searchInput} />
+                  {!!contentSearch && <TouchableOpacity style={styles.clearSearch} onPress={() => setContentSearch('')}><Text style={styles.clearSearchText}>×</Text></TouchableOpacity>}
+                </View>
 
                 <View style={styles.filterRow}>
                   {[
@@ -1112,29 +1055,35 @@ export default function App() {
 
 const styles = StyleSheet.create({
   container: {flex: 1, backgroundColor: '#F3F8FC'},
-  content: {paddingHorizontal: 24, paddingTop: 25, paddingBottom: 40},
+  content: {paddingHorizontal: 18, paddingTop: 12, paddingBottom: 24},
 
   header: {
     flexDirection: 'row',
     justifyContent: 'space-between',
     alignItems: 'center',
-    marginBottom: 45,
+    marginBottom: 20,
   },
-  logo: {fontSize: 27, fontWeight: '800', letterSpacing: 5, color: '#193B56'},
+  logo: {fontSize: 23, fontWeight: '800', letterSpacing: 5, color: '#193B56'},
   tagline: {fontSize: 10, letterSpacing: 4, color: '#7290A6', marginTop: 4},
   headerMark: {fontSize: 25, color: '#7290A6'},
 
-  intro: {marginBottom: 30},
+  intro: {marginBottom: 18},
+  homeIntro: {marginTop: 10, marginBottom: 22},
+  compactIntro: {marginTop: 2, marginBottom: 13},
+  homeHeading: {fontSize: 29, lineHeight: 35, fontWeight: '800', color: '#193B56', marginTop: 5},
+  screenHeading: {fontSize: 27, lineHeight: 32, fontWeight: '800', color: '#193B56', marginTop: 3},
+  compactDescription: {fontSize: 13, lineHeight: 18, color: '#62788A', marginTop: 5},
+  inlineCount: {fontSize: 13, color: '#8297A8', fontWeight: '500'},
   smallHeading: {
     fontSize: 11,
     fontWeight: '700',
     letterSpacing: 3,
     color: '#6489A5',
-    marginBottom: 14,
+    marginBottom: 6,
   },
   heading: {
-    fontSize: 39,
-    lineHeight: 48,
+    fontSize: 30,
+    lineHeight: 36,
     fontWeight: '700',
     color: '#193B56',
   },
@@ -1142,15 +1091,15 @@ const styles = StyleSheet.create({
     fontSize: 15,
     lineHeight: 24,
     color: '#62788A',
-    marginTop: 14,
+    marginTop: 6,
   },
 
   libraryCard: {
     backgroundColor: '#DCECF8',
     borderRadius: 22,
-    padding: 25,
-    minHeight: 220,
-    marginBottom: 18,
+    padding: 18,
+    minHeight: 150,
+    marginBottom: 14,
   },
   cardNumber: {
     fontSize: 10,
@@ -1159,10 +1108,10 @@ const styles = StyleSheet.create({
     color: '#66839A',
   },
   cardTitle: {
-    fontSize: 30,
+    fontSize: 24,
     fontWeight: '700',
     color: '#193B56',
-    marginTop: 25,
+    marginTop: 15,
   },
   cardDescription: {
     fontSize: 14,
@@ -1182,7 +1131,7 @@ const styles = StyleSheet.create({
     fontWeight: '700',
     letterSpacing: 2,
     color: '#6489A5',
-    marginBottom: 28,
+    marginBottom: 12,
   },
 
   collectionGrid: {
@@ -1192,16 +1141,16 @@ const styles = StyleSheet.create({
   },
   collectionCard: {
     width: '48%',
-    minHeight: 175,
-    borderRadius: 20,
-    padding: 16,
-    marginBottom: 14,
+    minHeight: 126,
+    borderRadius: 16,
+    padding: 13,
+    marginBottom: 10,
   },
   collectionTitle: {
-    fontSize: 21,
+    fontSize: 18,
     fontWeight: '700',
     color: '#193B56',
-    marginTop: 23,
+    marginTop: 13,
   },
   topicCount: {
     fontSize: 10,
@@ -1217,6 +1166,7 @@ const styles = StyleSheet.create({
     marginTop: 8,
   },
 
+  syncUtilityCard: {width: '100%', minHeight: 0, paddingVertical: 12, marginTop: 2, borderRadius: 13},
   updateAllCard: {
     backgroundColor: '#DCECF8',
     borderWidth: 1,
@@ -1293,25 +1243,29 @@ const styles = StyleSheet.create({
   },
 
   sectionHeading: {
-    fontSize: 23,
+    fontSize: 18,
     fontWeight: '700',
     color: '#193B56',
-    marginBottom: 16,
+    marginBottom: 8,
   },
   topicGrid: {
     flexDirection: 'row',
     flexWrap: 'wrap',
     justifyContent: 'space-between',
-    marginTop: 14,
+    marginTop: 4,
   },
   topicCard: {
     width: '48%',
-    minHeight: 125,
-    borderRadius: 18,
-    padding: 15,
-    marginBottom: 14,
+    minHeight: 105,
+    borderRadius: 14,
+    padding: 12,
+    marginBottom: 10,
     justifyContent: 'space-between',
   },
+  topicCardTopRow: {flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between'},
+  pinButton: {minWidth: 28, minHeight: 25, alignItems: 'center', justifyContent: 'center'},
+  pinIcon: {fontSize: 17, color: '#71899A'},
+  pinIconActive: {color: '#193B56'},
   topicCardNumber: {
     fontSize: 10,
     fontWeight: '700',
@@ -1319,11 +1273,11 @@ const styles = StyleSheet.create({
     color: '#66839A',
   },
   topicCardName: {
-    fontSize: 16,
-    lineHeight: 22,
+    fontSize: 14,
+    lineHeight: 19,
     fontWeight: '700',
     color: '#193B56',
-    marginTop: 12,
+    marginTop: 5,
   },
   topicCardArrow: {
     fontSize: 19,
@@ -1332,16 +1286,20 @@ const styles = StyleSheet.create({
     marginTop: 8,
   },
 
+  searchWrap: {position: 'relative', marginBottom: 8},
+  clearSearch: {position: 'absolute', right: 10, top: 5, bottom: 5, width: 34, alignItems: 'center', justifyContent: 'center'},
+  clearSearchText: {fontSize: 25, lineHeight: 28, color: '#6F8494', fontWeight: '400'},
   searchInput: {
     backgroundColor: '#FFFFFF',
     borderWidth: 1,
     borderColor: '#DCE5EC',
     borderRadius: 13,
     paddingHorizontal: 16,
-    paddingVertical: 14,
+    paddingVertical: 10,
+    paddingRight: 42,
     fontSize: 14,
     color: '#193B56',
-    marginBottom: 18,
+    marginBottom: 0,
   },
   resultCount: {
     fontSize: 10,
@@ -1353,10 +1311,10 @@ const styles = StyleSheet.create({
   aeonTopicButton: {
     backgroundColor: '#193B56',
     borderRadius: 12,
-    paddingVertical: 16,
+    paddingVertical: 11,
     paddingHorizontal: 18,
     marginTop: -12,
-    marginBottom: 20,
+    marginBottom: 10,
     alignItems: 'center',
   },
   aeonTopicButtonText: {
@@ -1372,7 +1330,7 @@ const styles = StyleSheet.create({
     borderColor: '#DCE7EF',
     borderRadius: 13,
     padding: 14,
-    marginBottom: 22,
+    marginBottom: 12,
     flexDirection: 'row',
     alignItems: 'center',
   },
@@ -1505,7 +1463,7 @@ const styles = StyleSheet.create({
   note: {fontSize: 14, lineHeight: 22, color: '#62788A', marginTop: 22},
   error: {color: '#B33A3A', fontSize: 12, lineHeight: 19, marginVertical: 12},
 
-  footer: {alignItems: 'center', marginTop: 35, gap: 8},
+  footer: {alignItems: 'center', marginTop: 20, gap: 5},
   footerText: {
     fontSize: 9,
     letterSpacing: 2,
